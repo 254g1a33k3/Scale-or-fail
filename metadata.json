@@ -1,0 +1,6 @@
+{
+  "name": "Knockout Live",
+  "description": "Real-time True/False Live Quiz & Elimination Dashboard with QR-accessible Mobile Student Portal and 15-second shot clock.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
