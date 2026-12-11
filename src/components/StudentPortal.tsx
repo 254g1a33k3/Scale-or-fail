@@ -180,6 +180,25 @@ export function StudentPortal({ initialRoomCode }: { initialRoomCode: string }) 
     [state, studentToken]
   );
 
+  const handleAutoScale = useCallback(async () => {
+    if (!state || !studentToken || !state.student.autoScaleAvailable) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/rooms/${state.roomCode}/auto-scale`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${studentToken}` },
+      });
+      const data = await res.json();
+      if (data.state) setState(data.state as StudentStatePayload);
+      if (!res.ok) throw new Error(data.error || 'Unable to use Auto Scale.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to use Auto Scale.');
+    } finally {
+      setSubmitting(false);
+    }
+  }, [state, studentToken]);
+
   // Join Screen (before entering room)
   if (!state || !studentToken) {
     return (
@@ -387,8 +406,9 @@ export function StudentPortal({ initialRoomCode }: { initialRoomCode: string }) 
                   PASSED — Question {state.currentQuestionNumber} Cleared
                 </div>
                 <p className="text-xs text-emerald-200/80 mt-0.5">
-                  You answered {state.student.currentRoundChoice}. Next question unlocks when the
-                  host advances.
+                  {state.student.currentRoundAutoScaled
+                    ? `Auto Scale counted your original answer (${state.student.currentRoundChoice}) as passed. Next question unlocks when the host advances.`
+                    : `You answered ${state.student.currentRoundChoice}. Next question unlocks when the host advances.`}
                 </p>
               </div>
             </div>
@@ -473,6 +493,22 @@ export function StudentPortal({ initialRoomCode }: { initialRoomCode: string }) 
               Player: <strong className="text-slate-200">{state.student.name}</strong> · Room{' '}
               <span className="font-mono">{state.roomCode}</span>
             </div>
+
+            {state.student.autoScaleAvailable && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleAutoScale}
+                className="w-full min-h-[48px] px-4 py-3 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-xl transition-colors"
+              >
+                {submitting ? 'Applying Auto Scale...' : 'Use Auto Scale (once per quiz)'}
+              </button>
+            )}
+            {state.student.autoScaleUsed && (
+              <p className="text-xs text-amber-300">
+                Your Auto Scale has already been used for this quiz.
+              </p>
+            )}
           </div>
         </div>
       )}

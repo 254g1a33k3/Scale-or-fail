@@ -32,6 +32,7 @@ interface QuestionResult {
   choice: EliminationChoice;
   answeredAt: number;
   questionNumber: number;
+  autoScaled?: boolean;
 }
 
 interface StudentRecord {
@@ -42,7 +43,9 @@ interface StudentRecord {
   joinedAt: number;
   status: StudentStatus;
   streak: number;
+  autoScaleUsed: boolean;
   eliminatedOnQuestion: number | null;
+  eliminatedQuestionId: string | null;
   eliminatedChoice: EliminationChoice | null;
   eliminationReason: string | null;
   results: Record<string, QuestionResult>;
@@ -58,6 +61,7 @@ interface ActivityEntry {
     | 'eliminate_timeout'
     | 'eliminate_host'
     | 'restore_host'
+    | 'auto_scale'
     | 'round_start'
     | 'round_pause'
     | 'round_resume'
@@ -71,6 +75,8 @@ interface ActivityEntry {
 interface QuizRoom {
   roomCode: string;
   hostToken: string;
+  hostPasswordSalt: string;
+  hostPasswordHash: string;
   createdAt: number;
   questions: QuestionRecord[];
   currentQuestionIndex: number;
@@ -133,11 +139,15 @@ function generateToken(): string {
   return crypto.randomBytes(24).toString('hex');
 }
 
-function createRoom(): QuizRoom {
+function createRoom(hostPassword: string): QuizRoom {
   const roomCode = generateRoomCode();
+  const hostPasswordSalt = crypto.randomBytes(16).toString('hex');
+  const hostPasswordHash = crypto.scryptSync(hostPassword, hostPasswordSalt, 64).toString('hex');
   const room: QuizRoom = {
     roomCode,
     hostToken: generateToken(),
+    hostPasswordSalt,
+    hostPasswordHash,
     createdAt: Date.now(),
     questions: DEFAULT_QUESTIONS.map((q) => ({
       id: generateId('q'),
@@ -170,8 +180,8 @@ function appendActivity(
     timestamp: Date.now(),
     ...entry,
   });
-  if (room.activityLog.length > 150) {
-    room.activityLog.length = 150;
+  if (room.activityLog.length > 5000) {
+    room.activityLog.length = 5000;
   }
 }
 
@@ -213,11 +223,17 @@ function buildStudentPayload(room: QuizRoom, student: StudentRecord) {
       eliminatedOnQuestion: student.eliminatedOnQuestion,
       eliminatedChoice: student.eliminatedChoice,
       eliminationReason: student.eliminationReason,
+      autoScaleAvailable:
+        student.status === 'eliminated' &&
+        student.eliminationReason === 'Incorrect answer' &&
+        !student.autoScaleUsed,
+      autoScaleUsed: student.autoScaleUsed,
       currentRoundStatus,
       currentRoundChoice:
         currentResult && (currentResult.choice === 'TRUE' || currentResult.choice === 'FALSE')
           ? currentResult.choice
           : null,
+      currentRoundAutoScaled: Boolean(currentResult?.autoScaled),
     },
   };
 }
@@ -238,13 +254,16 @@ function buildHostPayload(room: QuizRoom) {
         liveStatus = 'passed';
       }
 
-      const matrix: Record<string, { status: 'passed' | 'eliminated'; choice: EliminationChoice }> =
-        {};
+      const matrix: Record<
+        string,
+        { status: 'passed' | 'eliminated'; choice: EliminationChoice; autoScaled?: boolean }
+      > = {};
       for (const q of room.questions) {
         if (s.results[q.id]) {
           matrix[q.id] = {
             status: s.results[q.id].status,
             choice: s.results[q.id].choice,
+            autoScaled: Boolean(s.results[q.id].autoScaled),
           };
         }
       }
@@ -256,6 +275,7 @@ function buildHostPayload(room: QuizRoom) {
         status: s.status,
         liveStatus,
         streak: s.streak,
+        autoScaleUsed: s.autoScaleUsed,
         eliminatedOnQuestion: s.eliminatedOnQuestion,
         eliminatedChoice: s.eliminatedChoice,
         eliminationReason: s.eliminationReason,
@@ -275,6 +295,7 @@ function buildHostPayload(room: QuizRoom) {
     pausedRemainingMs: room.pausedRemainingMs,
     roundDurationMs: ROUND_DURATION_MS,
     revealAnswer: room.roundStatus === 'ended' ? room.revealAnswer : false,
+    hostPasswordConfigured: Boolean(room.hostPasswordSalt && room.hostPasswordHash),
     revealedAnswer,
     quizFinished: room.quizFinished,
     currentQuestion: currentQ
@@ -414,6 +435,7 @@ function handleStudentAnswer(
     student.status = 'eliminated';
     student.streak = 0;
     student.eliminatedOnQuestion = questionNumber;
+    student.eliminatedQuestionId = currentQ.id;
     student.eliminatedChoice = choice;
     student.eliminationReason = 'Incorrect answer';
     student.results[currentQ.id] = {
@@ -490,17 +512,53 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   // Create a new quiz room
-  app.post('/api/rooms', (_req, res) => {
-    const room = createRoom();
+  app.post('/api/rooms', (req, res) => {
+    const hostPassword = typeof req.body?.hostPassword === 'string' ? req.body.hostPassword : '';
+    if (hostPassword.length < 8 || hostPassword.length > 128) {
+      res.status(400).json({ error: 'Host password must be between 8 and 128 characters.' });
+      return;
+    }
+    const room = createRoom(hostPassword);
     res.status(201).json({
       roomCode: room.roomCode,
       hostToken: room.hostToken,
     });
   });
 
+  app.post('/api/rooms/:roomCode/host/login', (req, res) => {
+    const roomCode = String(req.params.roomCode || '').toUpperCase().trim();
+    const room = rooms.get(roomCode);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (
+      !room ||
+      password.length > 128 ||
+      !safeTokenEquals(
+        crypto.scryptSync(password, room?.hostPasswordSalt ?? '', 64).toString('hex'),
+        room?.hostPasswordHash ?? ''
+      )
+    ) {
+      res.status(401).json({ error: 'Invalid room code or host password.' });
+      return;
+    }
+    res.json({ roomCode, hostToken: room.hostToken });
+  });
+
   // Check if host token is still valid for an existing room
   app.get('/api/rooms/:roomCode/host/verify', requireHostAuth, (req: HostRequest, res) => {
     res.json({ valid: true, roomCode: req.quizRoom!.roomCode });
+  });
+
+  app.post('/api/rooms/:roomCode/host/set-password', requireHostAuth, (req: HostRequest, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Host password must be between 8 and 128 characters.' });
+      return;
+    }
+    const room = req.quizRoom!;
+    room.hostPasswordSalt = crypto.randomBytes(16).toString('hex');
+    room.hostPasswordHash = crypto.scryptSync(password, room.hostPasswordSalt, 64).toString('hex');
+    broadcastRoomState(room);
+    res.json({ ok: true });
   });
 
   // Public student-safe room check (NO question statements, NO answers)
@@ -596,7 +654,9 @@ async function startServer() {
       joinedAt: Date.now(),
       status: 'active',
       streak: 0,
+      autoScaleUsed: false,
       eliminatedOnQuestion: null,
+      eliminatedQuestionId: null,
       eliminatedChoice: null,
       eliminationReason: null,
       results: {},
@@ -652,6 +712,66 @@ async function startServer() {
       res.status(400).json({ error: result.error, state: buildStudentPayload(room, student) });
       return;
     }
+    res.json({ ok: true, state: buildStudentPayload(room, student) });
+  });
+
+  app.post('/api/rooms/:roomCode/auto-scale', (req, res) => {
+    const roomCode = String(req.params.roomCode || '').toUpperCase().trim();
+    const room = rooms.get(roomCode);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const student = Array.from(room.students.values()).find((item) => safeTokenEquals(token, item.token));
+    if (!student) {
+      res.status(401).json({ error: 'Invalid student session.' });
+      return;
+    }
+    if (student.autoScaleUsed) {
+      res.status(400).json({
+        error: 'Auto Scale has already been used for this quiz.',
+        state: buildStudentPayload(room, student),
+      });
+      return;
+    }
+    if (
+      student.status !== 'eliminated' ||
+      student.eliminationReason !== 'Incorrect answer' ||
+      !student.eliminatedQuestionId
+    ) {
+      res.status(400).json({
+        error: 'Auto Scale is only available after an incorrect answer.',
+        state: buildStudentPayload(room, student),
+      });
+      return;
+    }
+    const result = student.results[student.eliminatedQuestionId];
+    if (!result || result.status !== 'eliminated' || (result.choice !== 'TRUE' && result.choice !== 'FALSE')) {
+      res.status(400).json({
+        error: 'The incorrect answer could not be found for Auto Scale.',
+        state: buildStudentPayload(room, student),
+      });
+      return;
+    }
+
+    result.status = 'passed';
+    result.autoScaled = true;
+    student.autoScaleUsed = true;
+    student.status = 'active';
+    student.eliminatedOnQuestion = null;
+    student.eliminatedQuestionId = null;
+    student.eliminatedChoice = null;
+    student.eliminationReason = null;
+    student.streak = Object.values(student.results).filter((entry) => entry.status === 'passed').length;
+    appendActivity(room, {
+      type: 'auto_scale',
+      studentName: student.name,
+      questionNumber: result.questionNumber,
+      message: `${student.name} used Auto Scale on Q${result.questionNumber} (original answer ${result.choice} preserved)`,
+    });
+    broadcastRoomState(room);
     res.json({ ok: true, state: buildStudentPayload(room, student) });
   });
 
@@ -834,6 +954,8 @@ async function startServer() {
         s.eliminatedOnQuestion = null;
         s.eliminatedChoice = null;
         s.eliminationReason = null;
+        s.eliminatedQuestionId = null;
+        s.autoScaleUsed = false;
         s.results = {};
       }
     }

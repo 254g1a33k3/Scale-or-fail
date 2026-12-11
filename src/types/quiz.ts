@@ -13,6 +13,7 @@ export interface HostQuestionItem {
 export interface HostStudentMatrixCell {
   status: 'passed' | 'eliminated';
   choice: EliminationChoice;
+  autoScaled?: boolean;
 }
 
 export interface HostStudentItem {
@@ -22,6 +23,7 @@ export interface HostStudentItem {
   status: StudentStatus;
   liveStatus: LiveRoundStatus;
   streak: number;
+  autoScaleUsed: boolean;
   eliminatedOnQuestion: number | null;
   eliminatedChoice: EliminationChoice | null;
   eliminationReason: string | null;
@@ -38,6 +40,7 @@ export interface ActivityEntry {
     | 'eliminate_timeout'
     | 'eliminate_host'
     | 'restore_host'
+    | 'auto_scale'
     | 'round_start'
     | 'round_end'
     | 'session_reset';
@@ -58,6 +61,7 @@ export interface HostStatePayload {
   pausedRemainingMs: number | null;
   roundDurationMs: number;
   revealAnswer: boolean;
+  hostPasswordConfigured: boolean;
   revealedAnswer: AnswerChoice | null;
   quizFinished: boolean;
   currentQuestion: {
@@ -89,7 +93,10 @@ export interface StudentStatePayload {
     eliminatedOnQuestion: number | null;
     eliminatedChoice: EliminationChoice | null;
     eliminationReason: string | null;
+    autoScaleAvailable: boolean;
+    autoScaleUsed: boolean;
     currentRoundStatus: LiveRoundStatus;
     currentRoundChoice: AnswerChoice | null;
+    currentRoundAutoScaled: boolean;
   };
 }

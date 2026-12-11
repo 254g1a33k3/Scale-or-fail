@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  KeyRound,
   Pause,
   Play,
   RotateCcw,
@@ -54,6 +55,10 @@ export function HostDashboard() {
   const [actionBusy, setActionBusy] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [questionManagerOpen, setQuestionManagerOpen] = useState(false);
+  const [accessRoomCode, setAccessRoomCode] = useState('');
+  const [accessPassword, setAccessPassword] = useState('');
+  const [newRoomPassword, setNewRoomPassword] = useState('');
+  const [hostPasswordDraft, setHostPasswordDraft] = useState('');
 
   const [contenderFilter, setContenderFilter] = useState<'all' | 'pending' | 'passed' | 'eliminated'>(
     'all'
@@ -68,15 +73,19 @@ export function HostDashboard() {
     hostState?.pausedRemainingMs
   );
 
-  const createNewRoom = useCallback(async () => {
+  const createNewRoom = useCallback(async (hostPassword: string) => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/rooms', { method: 'POST' });
+      const res = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostPassword }),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Unable to create quiz room.');
       const nextSession = { roomCode: data.roomCode, hostToken: data.hostToken };
-      sessionStorage.setItem(HOST_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      localStorage.setItem(HOST_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
       setSession(nextSession);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to initialize quiz room.');
@@ -89,7 +98,9 @@ export function HostDashboard() {
   useEffect(() => {
     let cancelled = false;
     async function init() {
-      const raw = sessionStorage.getItem(HOST_SESSION_STORAGE_KEY);
+      const raw =
+        localStorage.getItem(HOST_SESSION_STORAGE_KEY) ||
+        sessionStorage.getItem(HOST_SESSION_STORAGE_KEY);
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as StoredHostSession;
@@ -98,24 +109,61 @@ export function HostDashboard() {
               headers: { Authorization: `Bearer ${parsed.hostToken}` },
             });
             if (verifyRes.ok && !cancelled) {
+              localStorage.setItem(HOST_SESSION_STORAGE_KEY, JSON.stringify(parsed));
               setSession(parsed);
               setLoading(false);
               return;
             }
           }
         } catch {
-          // Fall through to creating a fresh room
+          // Show the room access form if the saved host session is invalid.
         }
       }
       if (!cancelled) {
-        await createNewRoom();
+        localStorage.removeItem(HOST_SESSION_STORAGE_KEY);
+        sessionStorage.removeItem(HOST_SESSION_STORAGE_KEY);
+        setLoading(false);
       }
     }
     init();
     return () => {
       cancelled = true;
     };
-  }, [createNewRoom]);
+  }, []);
+
+  async function handleHostLogin(event: React.FormEvent) {
+    event.preventDefault();
+    const roomCode = accessRoomCode.trim().toUpperCase();
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/rooms/${roomCode}/host/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: accessPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Unable to open room.');
+      const nextSession = { roomCode: data.roomCode, hostToken: data.hostToken };
+      localStorage.setItem(HOST_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      setSession(nextSession);
+      setAccessPassword('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to open room.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCreateRoom(event: React.FormEvent) {
+    event.preventDefault();
+    if (newRoomPassword.length < 8) {
+      setErrorMsg('Host password must be at least 8 characters.');
+      return;
+    }
+    await createNewRoom(newRoomPassword);
+    setNewRoomPassword('');
+  }
 
   // Poll shared Supabase-backed state for Vercel/serverless hosting
   useEffect(() => {
@@ -130,8 +178,11 @@ export function HostDashboard() {
           headers: { Authorization: `Bearer ${session!.hostToken}` },
         });
         if (res.status === 401) {
+          localStorage.removeItem(HOST_SESSION_STORAGE_KEY);
           sessionStorage.removeItem(HOST_SESSION_STORAGE_KEY);
-          await createNewRoom();
+          setHostState(null);
+          setSession(null);
+          setErrorMsg('Host session expired. Enter the room code and password to reopen it.');
           return;
         }
         if (!res.ok) throw new Error('Unable to synchronize quiz state.');
@@ -172,7 +223,7 @@ export function HostDashboard() {
   }, [studentJoinUrl]);
 
   async function postHostAction(path: string, body?: unknown, method: 'POST' | 'DELETE' = 'POST') {
-    if (!session) return;
+    if (!session) return false;
     setActionBusy(true);
     setErrorMsg(null);
     try {
@@ -188,10 +239,23 @@ export function HostDashboard() {
       if (!res.ok) {
         throw new Error(data.error || 'Action failed.');
       }
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Request failed.');
+      return false;
     } finally {
       setActionBusy(false);
+    }
+  }
+
+  async function handleSetHostPassword(event: React.FormEvent) {
+    event.preventDefault();
+    const saved = await postHostAction('/set-password', { password: hostPasswordDraft });
+    if (saved) {
+      setHostPasswordDraft('');
+      setHostState((current) =>
+        current ? { ...current, hostPasswordConfigured: true } : current
+      );
     }
   }
 
@@ -227,6 +291,93 @@ export function HostDashboard() {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="text-sm font-medium text-slate-600">Initializing live quiz studio...</div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white flex items-center justify-center px-5 py-10">
+        <div className="w-full max-w-md space-y-6">
+          <div className="space-y-2">
+            <h1 className="text-2xl font-bold tracking-tight font-display">Knockout Live Host</h1>
+            <p className="text-sm text-slate-300">
+              Reopen a shared room from any device using its room code and host password, or create
+              a new protected room.
+            </p>
+          </div>
+
+          {errorMsg && (
+            <div className="px-3.5 py-2.5 bg-red-950/70 border border-red-800 rounded-xl text-xs font-medium text-red-200">
+              {errorMsg}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleHostLogin}
+            className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4"
+          >
+            <h2 className="text-sm font-semibold">Open an existing room</h2>
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-medium text-slate-300">Room Code</span>
+              <input
+                type="text"
+                value={accessRoomCode}
+                onChange={(event) => setAccessRoomCode(event.target.value.toUpperCase())}
+                maxLength={8}
+                required
+                autoComplete="off"
+                className="w-full px-4 py-3 text-base font-mono font-bold tracking-widest uppercase bg-slate-950 border border-slate-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-medium text-slate-300">Host Password</span>
+              <input
+                type="password"
+                value={accessPassword}
+                onChange={(event) => setAccessPassword(event.target.value)}
+                required
+                autoComplete="current-password"
+                className="w-full px-4 py-3 text-base bg-slate-950 border border-slate-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={loading || !accessRoomCode.trim() || !accessPassword}
+              className="w-full min-h-[48px] px-5 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-xl transition-all"
+            >
+              {loading ? 'Opening room...' : 'Open Room'}
+            </button>
+          </form>
+
+          <form
+            onSubmit={handleCreateRoom}
+            className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4"
+          >
+            <h2 className="text-sm font-semibold">Create a new room</h2>
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-medium text-slate-300">Set Host Password</span>
+              <input
+                type="password"
+                value={newRoomPassword}
+                onChange={(event) => setNewRoomPassword(event.target.value)}
+                minLength={8}
+                maxLength={128}
+                required
+                autoComplete="new-password"
+                placeholder="At least 8 characters"
+                className="w-full px-4 py-3 text-base bg-slate-950 border border-slate-700 rounded-xl text-white placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={loading || newRoomPassword.length < 8}
+              className="w-full min-h-[48px] px-5 py-3 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-xl transition-all"
+            >
+              {loading ? 'Creating room...' : 'Create Protected Room'}
+            </button>
+          </form>
+        </div>
       </div>
     );
   }
@@ -551,7 +702,13 @@ export function HostDashboard() {
                 <button
                   type="button"
                   disabled={actionBusy}
-                  onClick={createNewRoom}
+                  onClick={() => {
+                    localStorage.removeItem(HOST_SESSION_STORAGE_KEY);
+                    sessionStorage.removeItem(HOST_SESSION_STORAGE_KEY);
+                    setHostState(null);
+                    setSession(null);
+                    setErrorMsg(null);
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg transition-colors whitespace-nowrap"
                 >
                   New Room
@@ -621,6 +778,36 @@ export function HostDashboard() {
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
               </div>
+
+              <form onSubmit={handleSetHostPassword} className="pt-3 border-t border-slate-100 space-y-2">
+                <label htmlFor="host-room-password" className="block text-xs font-medium text-slate-700">
+                  {hostState?.hostPasswordConfigured ? 'Change host access password' : 'Set host access password'}
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="host-room-password"
+                    type="password"
+                    value={hostPasswordDraft}
+                    onChange={(event) => setHostPasswordDraft(event.target.value)}
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    placeholder="At least 8 characters"
+                    className="min-w-0 flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="submit"
+                    disabled={actionBusy || hostPasswordDraft.length < 8}
+                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </div>
+                <p className="text-[11px] leading-snug text-slate-500">
+                  Use the room code and this password to open the same host dashboard on another device.
+                </p>
+              </form>
 
               {window.location.hostname.startsWith('ais-dev-') && (
                 <p className="text-[11px] leading-snug text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
@@ -713,7 +900,8 @@ export function HostDashboard() {
                 Live Activity &amp; Elimination Feed
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Timestamped joins, passes, wrong answers, and timeouts
+                Timestamped joins, answers, Auto Scale rescues, and timeouts ·{' '}
+                {hostState?.activityLog.length ?? 0} events retained
               </p>
             </div>
 
@@ -729,6 +917,7 @@ export function HostDashboard() {
                     entry.type === 'eliminate_timeout' ||
                     entry.type === 'eliminate_host';
                   const isPass = entry.type === 'pass' || entry.type === 'restore_host';
+                  const isAutoScale = entry.type === 'auto_scale';
 
                   return (
                     <div key={entry.id} className="px-5 py-3 flex items-start gap-3">
@@ -740,6 +929,8 @@ export function HostDashboard() {
                           className={`text-xs leading-relaxed ${
                             isElim
                               ? 'text-red-700 font-medium'
+                              : isAutoScale
+                              ? 'text-amber-700 font-medium'
                               : isPass
                               ? 'text-emerald-700 font-medium'
                               : 'text-slate-700'
@@ -774,6 +965,7 @@ export function HostDashboard() {
               <span className="inline-flex items-center gap-1 text-red-700 font-semibold">
                 <XCircle className="w-3.5 h-3.5" /> Eliminated
               </span>
+              <span className="font-semibold text-amber-700">AS Auto Scale</span>
               <span className="text-slate-400">— Locked</span>
             </div>
           </div>
@@ -840,10 +1032,16 @@ export function HostDashboard() {
                           >
                             {cell?.status === 'passed' ? (
                               <span
-                                className="inline-flex items-center justify-center text-emerald-700 font-bold"
-                                title={`Passed Q${idx + 1} (${cell.choice})`}
+                                className={`inline-flex items-center justify-center gap-1 font-bold ${
+                                  cell.autoScaled ? 'text-amber-700' : 'text-emerald-700'
+                                }`}
+                                title={
+                                  cell.autoScaled
+                                    ? `Auto Scale on Q${idx + 1}; original answer ${cell.choice} preserved`
+                                    : `Passed Q${idx + 1} (${cell.choice})`
+                                }
                               >
-                                ✓
+                                ✓{cell.autoScaled && <span className="text-[10px]">AS</span>}
                               </span>
                             ) : cell?.status === 'eliminated' ? (
                               <span

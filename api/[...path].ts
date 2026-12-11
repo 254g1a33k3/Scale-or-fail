@@ -44,7 +44,7 @@ function appendActivity(room: RoomState, type: string, message: string, extra: a
     message,
     ...extra,
   });
-  room.activityLog = room.activityLog.slice(0, 150);
+  room.activityLog = room.activityLog.slice(0, 5000);
 }
 
 function currentQuestion(room: RoomState) {
@@ -135,6 +135,8 @@ function createInitialRoom(roomCode: string, hostToken: string) {
     pausedRemainingMs: null,
     revealAnswer: false,
     quizFinished: false,
+    hostPasswordSalt: null as string | null,
+    hostPasswordHash: null as string | null,
     students: [] as any[],
     activityLog: [] as any[],
   };
@@ -156,6 +158,7 @@ function hostPayload(room: RoomState) {
     pausedRemainingMs: room.pausedRemainingMs,
     roundDurationMs: ROUND_DURATION_MS,
     revealAnswer: room.roundStatus === 'ended' ? room.revealAnswer : false,
+    hostPasswordConfigured: Boolean(room.hostPasswordSalt && room.hostPasswordHash),
     revealedAnswer,
     quizFinished: room.quizFinished,
     currentQuestion: question ? { id: question.id, statement: question.statement } : null,
@@ -176,7 +179,7 @@ function hostPayload(room: RoomState) {
       for (const q of room.questions) {
         if (student.results?.[q.id]) matrix[q.id] = student.results[q.id];
       }
-      return { ...student, liveStatus, matrix };
+      return { ...student, autoScaleUsed: Boolean(student.autoScaleUsed), liveStatus, matrix };
     }),
     activityLog: room.activityLog,
   };
@@ -210,11 +213,28 @@ function studentPayload(room: RoomState, student: any) {
       eliminatedOnQuestion: student.eliminatedOnQuestion,
       eliminatedChoice: student.eliminatedChoice,
       eliminationReason: student.eliminationReason,
+      autoScaleAvailable:
+        student.status === 'eliminated' &&
+        student.eliminationReason === 'Incorrect answer' &&
+        !student.autoScaleUsed,
+      autoScaleUsed: Boolean(student.autoScaleUsed),
       currentRoundStatus,
       currentRoundChoice:
         result?.choice === 'TRUE' || result?.choice === 'FALSE' ? result.choice : null,
+      currentRoundAutoScaled: Boolean(result?.autoScaled),
     },
   };
+}
+
+function hashHostPassword(password: string, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyHostPassword(password: string, salt: string, expectedHash: string) {
+  const actualHash = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHash, 'hex');
+  return actualHash.length === expected.length && crypto.timingSafeEqual(actualHash, expected);
 }
 
 function bearer(req: VercelRequest) {
@@ -246,8 +266,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         roomCode = randomRoomCode();
         collision = await supabase.from('quiz_rooms').select('room_code').eq('room_code', roomCode).maybeSingle();
       }
+      const password = typeof req.body?.hostPassword === 'string' ? req.body.hostPassword : '';
+      if (password.length < 8 || password.length > 128) {
+        return json(res, 400, { error: 'Host password must be between 8 and 128 characters.' });
+      }
       const hostToken = randomToken();
       const state = createInitialRoom(roomCode, hostToken);
+      const passwordHash = hashHostPassword(password);
+      state.hostPasswordSalt = passwordHash.salt;
+      state.hostPasswordHash = passwordHash.hash;
       const { error } = await supabase.from('quiz_rooms').insert({
         room_code: roomCode,
         host_token: hostToken,
@@ -264,6 +291,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const room = await loadRoom(supabase, roomCode);
     if (!room) return json(res, 404, { error: 'Room not found.' });
     const state = room.state;
+
+    if (req.method === 'POST' && segments[2] === 'host' && segments[3] === 'login') {
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (
+        password.length > 128 ||
+        !state.hostPasswordSalt ||
+        !state.hostPasswordHash ||
+        !verifyHostPassword(password, state.hostPasswordSalt, state.hostPasswordHash)
+      ) {
+        return json(res, 401, { error: 'Invalid room code or host password.' });
+      }
+      return json(res, 200, { roomCode, hostToken: room.host_token });
+    }
 
     if (req.method === 'GET' && segments[2] === 'status') {
       return json(res, 200, {
@@ -326,6 +366,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         joinedAt: Date.now(),
         status: 'active',
         streak: 0,
+        autoScaleUsed: false,
         eliminatedOnQuestion: null,
         eliminatedChoice: null,
         eliminationReason: null,
@@ -369,6 +410,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         student.status = 'eliminated';
         student.streak = 0;
         student.eliminatedOnQuestion = questionNumber;
+        student.eliminatedQuestionId = question.id;
         student.eliminatedChoice = choice;
         student.eliminationReason = 'Incorrect answer';
         student.results[question.id] = { status: 'eliminated', choice, answeredAt: Date.now(), questionNumber };
@@ -378,11 +420,61 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return json(res, 200, { ok: true, state: studentPayload(state, student) });
     }
 
+    if (req.method === 'POST' && segments[2] === 'auto-scale') {
+      const token = bearer(req);
+      const student = state.students.find((item: any) => timingSafeEqual(token, item.token));
+      if (!student) return json(res, 401, { error: 'Invalid student session.' });
+      if (student.autoScaleUsed) {
+        return json(res, 400, { error: 'Auto Scale has already been used for this quiz.', state: studentPayload(state, student) });
+      }
+      if (student.status !== 'eliminated' || student.eliminationReason !== 'Incorrect answer') {
+        return json(res, 400, { error: 'Auto Scale is only available after an incorrect answer.', state: studentPayload(state, student) });
+      }
+
+      const questionId =
+        student.eliminatedQuestionId ??
+        state.questions[Number(student.eliminatedOnQuestion) - 1]?.id;
+      const result = questionId ? student.results?.[questionId] : undefined;
+      if (!result || result.status !== 'eliminated' || (result.choice !== 'TRUE' && result.choice !== 'FALSE')) {
+        return json(res, 400, { error: 'The incorrect answer could not be found for Auto Scale.', state: studentPayload(state, student) });
+      }
+
+      result.status = 'passed';
+      result.autoScaled = true;
+      student.autoScaleUsed = true;
+      student.status = 'active';
+      student.eliminatedOnQuestion = null;
+      student.eliminatedQuestionId = null;
+      student.eliminatedChoice = null;
+      student.eliminationReason = null;
+      student.streak = Object.values(student.results).filter((entry: any) => entry.status === 'passed').length;
+      appendActivity(
+        state,
+        'auto_scale',
+        `${student.name} used Auto Scale on Q${result.questionNumber} (original answer ${result.choice} preserved)`,
+        { studentName: student.name, questionNumber: result.questionNumber }
+      );
+      await saveRoom(supabase, roomCode, state);
+      return json(res, 200, { ok: true, state: studentPayload(state, student) });
+    }
+
     if (segments[2] === 'host') {
       if (!timingSafeEqual(bearer(req), room.host_token)) {
         return json(res, 401, { error: 'Unauthorized host token.' });
       }
       const action = segments[3];
+
+      if (req.method === 'POST' && action === 'set-password') {
+        const password = typeof req.body?.password === 'string' ? req.body.password : '';
+        if (password.length < 8 || password.length > 128) {
+          return json(res, 400, { error: 'Host password must be between 8 and 128 characters.' });
+        }
+        const passwordHash = hashHostPassword(password);
+        state.hostPasswordSalt = passwordHash.salt;
+        state.hostPasswordHash = passwordHash.hash;
+        await saveRoom(supabase, roomCode, state);
+        return json(res, 200, { ok: true });
+      }
 
       if (req.method === 'POST' && action === 'start-round') {
         if (!state.questions.length) return json(res, 400, { error: 'Add at least one True/False question first.' });
@@ -475,6 +567,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             student.eliminatedOnQuestion = null;
             student.eliminatedChoice = null;
             student.eliminationReason = null;
+            student.eliminatedQuestionId = null;
+            student.autoScaleUsed = false;
             student.results = {};
           }
         }
