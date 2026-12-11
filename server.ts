@@ -7,6 +7,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
+import { createClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 dotenv.config();
 
@@ -121,6 +123,209 @@ const DEFAULT_QUESTIONS: Array<{ statement: string; answer: AnswerChoice }> = [
 ];
 
 const rooms = new Map<string, QuizRoom>();
+let roomDatabase: SupabaseClient | null = null;
+
+interface RoomPersistenceWaiter {
+  version: number;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
+interface RoomPersistenceQueue {
+  version: number;
+  savedVersion: number;
+  failedVersion: number;
+  running: boolean;
+  waiters: RoomPersistenceWaiter[];
+}
+
+const roomPersistenceQueues = new Map<string, RoomPersistenceQueue>();
+
+function configureRoomPersistence(): void {
+  const url = process.env.SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.RENDER === 'true' ||
+    Boolean(process.env.RENDER_SERVICE_ID);
+
+  if (!url && !serviceRoleKey) {
+    if (isProduction) {
+      throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required in production.');
+    }
+    console.warn('Room persistence is disabled; local rooms will be lost when the server stops.');
+    return;
+  }
+  if (!url || !serviceRoleKey) {
+    throw new Error('Both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.');
+  }
+
+  roomDatabase = createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function serializeRoom(room: QuizRoom) {
+  return {
+    roomCode: room.roomCode,
+    hostToken: room.hostToken,
+    hostPasswordSalt: room.hostPasswordSalt,
+    hostPasswordHash: room.hostPasswordHash,
+    createdAt: room.createdAt,
+    questions: room.questions,
+    currentQuestionIndex: room.currentQuestionIndex,
+    roundStatus: room.roundStatus,
+    roundStartedAt: room.roundStartedAt,
+    roundEndsAt: room.roundEndsAt,
+    pausedRemainingMs: room.pausedRemainingMs,
+    revealAnswer: room.revealAnswer,
+    quizFinished: room.quizFinished,
+    students: Array.from(room.students.values()),
+    activityLog: room.activityLog.slice(0, 5000),
+  };
+}
+
+async function insertPersistedRoom(room: QuizRoom): Promise<void> {
+  if (!roomDatabase) return;
+  const { error } = await roomDatabase.from('quiz_rooms').insert({
+    room_code: room.roomCode,
+    host_token: room.hostToken,
+    state: serializeRoom(room),
+  });
+  if (error) throw error;
+}
+
+function flushRoomPersistence(room: QuizRoom, queue: RoomPersistenceQueue): void {
+  if (!roomDatabase || queue.running || queue.savedVersion >= queue.version) return;
+  queue.running = true;
+
+  void (async () => {
+    try {
+      while (queue.savedVersion < queue.version) {
+        const targetVersion = queue.version;
+        const { data, error } = await roomDatabase!
+          .from('quiz_rooms')
+          .update({
+            host_token: room.hostToken,
+            state: serializeRoom(room),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('room_code', room.roomCode)
+          .select('room_code')
+          .maybeSingle();
+        if (error) throw error;
+        if (!data) throw new Error(`Room ${room.roomCode} disappeared during persistence.`);
+
+        queue.savedVersion = targetVersion;
+        const completed = queue.waiters.filter((waiter) => waiter.version <= targetVersion);
+        queue.waiters = queue.waiters.filter((waiter) => waiter.version > targetVersion);
+        completed.forEach((waiter) => waiter.resolve());
+      }
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      queue.failedVersion = queue.version;
+      const failed = queue.waiters;
+      queue.waiters = [];
+      failed.forEach((waiter) => waiter.reject(failure));
+      console.error(`Room ${room.roomCode} persistence failed:`, failure);
+    } finally {
+      queue.running = false;
+      if (queue.version > queue.failedVersion && queue.savedVersion < queue.version) {
+        flushRoomPersistence(room, queue);
+      }
+    }
+  })();
+}
+
+function persistRoom(room: QuizRoom): Promise<void> {
+  if (!roomDatabase) return Promise.resolve();
+
+  let queue = roomPersistenceQueues.get(room.roomCode);
+  if (!queue) {
+    queue = { version: 0, savedVersion: 0, failedVersion: 0, running: false, waiters: [] };
+    roomPersistenceQueues.set(room.roomCode, queue);
+  }
+
+  const version = ++queue.version;
+  const result = new Promise<void>((resolve, reject) => {
+    queue!.waiters.push({ version, resolve, reject });
+  });
+  flushRoomPersistence(room, queue);
+  return result;
+}
+
+function hydrateRoom(roomCode: string, hostToken: string, rawState: Record<string, any>): QuizRoom {
+  const students = Array.isArray(rawState.students) ? rawState.students : [];
+  const room: QuizRoom = {
+    roomCode,
+    hostToken,
+    hostPasswordSalt: typeof rawState.hostPasswordSalt === 'string' ? rawState.hostPasswordSalt : '',
+    hostPasswordHash: typeof rawState.hostPasswordHash === 'string' ? rawState.hostPasswordHash : '',
+    createdAt: Number(rawState.createdAt) || Date.now(),
+    questions: Array.isArray(rawState.questions) ? rawState.questions : [],
+    currentQuestionIndex: Number(rawState.currentQuestionIndex) || 0,
+    roundStatus: rawState.roundStatus ?? 'waiting',
+    roundStartedAt: rawState.roundStartedAt ?? null,
+    roundEndsAt: rawState.roundEndsAt ?? null,
+    pausedRemainingMs: rawState.pausedRemainingMs ?? null,
+    revealAnswer: Boolean(rawState.revealAnswer),
+    quizFinished: Boolean(rawState.quizFinished),
+    students: new Map(
+      students.map((student: StudentRecord) => [
+        student.id,
+        {
+          ...student,
+          autoScaleUsed: Boolean(student.autoScaleUsed),
+          eliminatedQuestionId: student.eliminatedQuestionId ?? null,
+          results: student.results ?? {},
+        },
+      ])
+    ),
+    activityLog: Array.isArray(rawState.activityLog) ? rawState.activityLog.slice(0, 5000) : [],
+    roundTimerHandle: null,
+    hostSockets: new Set(),
+    studentSockets: new Map(),
+  };
+  rooms.set(roomCode, room);
+  return room;
+}
+
+async function restorePersistedRooms(): Promise<void> {
+  if (!roomDatabase) return;
+
+  const pageSize = 500;
+  let offset = 0;
+  let restored = 0;
+  while (true) {
+    const { data, error } = await roomDatabase
+      .from('quiz_rooms')
+      .select('room_code,host_token,state')
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    const rows = data ?? [];
+    for (const row of rows) {
+      const room = hydrateRoom(row.room_code, row.host_token, row.state ?? {});
+      if (room.roundStatus !== 'active' || !room.roundEndsAt) continue;
+
+      const remainingMs = room.roundEndsAt - Date.now();
+      if (remainingMs <= 0) {
+        finalizeRound(room, 'timeout');
+        await persistRoom(room);
+      } else {
+        room.roundTimerHandle = setTimeout(() => {
+          finalizeRound(room, 'timeout');
+          void persistRoom(room).catch((error) =>
+            console.error(`Failed to persist timed round for ${room.roomCode}:`, error)
+          );
+        }, remainingMs);
+      }
+    }
+    restored += rows.length;
+    if (rows.length < pageSize) break;
+    offset += pageSize;
+  }
+  console.log(`Restored ${restored} rooms from Supabase.`);
+}
 
 function generateRoomCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -387,6 +592,9 @@ function finalizeRound(room: QuizRoom, reason: 'timeout' | 'host_ended'): void {
   });
 
   broadcastRoomState(room);
+  void persistRoom(room).catch((error) =>
+    console.error(`Failed to persist finalized round for ${room.roomCode}:`, error)
+  );
 }
 
 function handleStudentAnswer(
@@ -507,18 +715,75 @@ function parseBulkQuestions(rawText: string): Array<{ statement: string; answer:
 }
 
 async function startServer() {
+  configureRoomPersistence();
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
 
+  app.use('/api/rooms/:roomCode', (req, res, next) => {
+    const roomCode = String(req.params.roomCode || '').toUpperCase().trim();
+    if (
+      !roomDatabase ||
+      req.method === 'GET' ||
+      req.method === 'HEAD' ||
+      req.path.endsWith('/host/login')
+    ) {
+      next();
+      return;
+    }
+
+    const sendJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.statusCode >= 400) return sendJson(body);
+      const room = rooms.get(roomCode);
+      if (!room) return sendJson(body);
+
+      void persistRoom(room)
+        .then(() => {
+          if (!res.headersSent && !res.destroyed) sendJson(body);
+        })
+        .catch((error) => {
+          console.error(`Failed to persist ${req.method} ${req.originalUrl}:`, error);
+          if (!res.headersSent && !res.destroyed) {
+            res.status(503);
+            sendJson({ error: 'Room state could not be saved. Please retry.' });
+          }
+        });
+      return res;
+    }) as Response['json'];
+    next();
+  });
+
+  app.get('/api/health', async (_req, res) => {
+    if (!roomDatabase) {
+      res.status(503).json({ status: 'unavailable', persistence: 'disabled' });
+      return;
+    }
+    const { error } = await roomDatabase.from('quiz_rooms').select('room_code').limit(1);
+    if (error) {
+      console.error('Room persistence health check failed:', error);
+      res.status(503).json({ status: 'unavailable', persistence: 'supabase' });
+      return;
+    }
+    res.json({ status: 'ok', persistence: 'supabase' });
+  });
+
   // Create a new quiz room
-  app.post('/api/rooms', (req, res) => {
+  app.post('/api/rooms', async (req, res) => {
     const hostPassword = typeof req.body?.hostPassword === 'string' ? req.body.hostPassword : '';
     if (hostPassword.length < 8 || hostPassword.length > 128) {
       res.status(400).json({ error: 'Host password must be between 8 and 128 characters.' });
       return;
     }
     const room = createRoom(hostPassword);
+    try {
+      await insertPersistedRoom(room);
+    } catch (error) {
+      rooms.delete(room.roomCode);
+      console.error(`Failed to persist new room ${room.roomCode}:`, error);
+      res.status(503).json({ error: 'Unable to save the new room. Please retry.' });
+      return;
+    }
     res.status(201).json({
       roomCode: room.roomCode,
       hostToken: room.hostToken,
@@ -1285,6 +1550,8 @@ async function startServer() {
     }
   }
 
+  await restorePersistedRooms();
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
@@ -1367,6 +1634,10 @@ async function startServer() {
           const res = handleStudentAnswer(boundRoom, student, choice);
           if (!res.ok) {
             sendJson(ws, { type: 'student:error', error: res.error });
+          } else {
+            void persistRoom(boundRoom).catch((error) =>
+              console.error(`Failed to persist WebSocket answer in ${boundRoom!.roomCode}:`, error)
+            );
           }
         }
       } catch {
